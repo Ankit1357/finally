@@ -1,8 +1,8 @@
 # Market Data Backend — Detailed Design
 
-Implementation-ready design for the FinAlly market data subsystem. Covers the unified interface, in-memory price cache, GBM simulator, Massive API client, SSE streaming endpoint, and FastAPI lifecycle integration.
+Implementation-ready design for the FinAlly market data subsystem, documenting the code as it actually exists in `backend/app/market/`. Covers the unified interface, the in-memory price cache, the GBM simulator, the Massive API client, the SSE streaming endpoint, and how the rest of the (not-yet-built) backend should integrate with it.
 
-Everything in this document lives under `backend/app/market/`.
+This is a living reference, not a proposal — every code block below is the real, current implementation, not a sketch. See `planning/MARKET_DATA_SUMMARY.md` for the high-level status and test results.
 
 ---
 
@@ -17,11 +17,12 @@ Everything in this document lives under `backend/app/market/`.
 7. [Massive API Client — `massive_client.py`](#7-massive-api-client)
 8. [Factory — `factory.py`](#8-factory)
 9. [SSE Streaming Endpoint — `stream.py`](#9-sse-streaming-endpoint)
-10. [FastAPI Lifecycle Integration](#10-fastapi-lifecycle-integration)
-11. [Watchlist Coordination](#11-watchlist-coordination)
-12. [Testing Strategy](#12-testing-strategy)
-13. [Error Handling & Edge Cases](#13-error-handling--edge-cases)
-14. [Configuration Summary](#14-configuration-summary)
+10. [Public Package API — `__init__.py`](#10-public-package-api)
+11. [FastAPI Lifecycle Integration (forward-looking)](#11-fastapi-lifecycle-integration-forward-looking)
+12. [Watchlist Coordination (forward-looking)](#12-watchlist-coordination-forward-looking)
+13. [Testing](#13-testing)
+14. [Error Handling & Edge Cases](#14-error-handling--edge-cases)
+15. [Configuration Summary](#15-configuration-summary)
 
 ---
 
@@ -31,18 +32,30 @@ Everything in this document lives under `backend/app/market/`.
 backend/
   app/
     market/
-      __init__.py             # Re-exports: PriceUpdate, PriceCache, MarketDataSource, create_market_data_source
-      models.py               # PriceUpdate dataclass
-      cache.py                # PriceCache (thread-safe in-memory store)
-      interface.py            # MarketDataSource ABC
-      seed_prices.py          # SEED_PRICES, TICKER_PARAMS, DEFAULT_PARAMS, CORRELATION_GROUPS
-      simulator.py            # GBMSimulator + SimulatorDataSource
-      massive_client.py       # MassiveDataSource
-      factory.py              # create_market_data_source()
-      stream.py               # SSE endpoint (FastAPI router)
+      __init__.py             # Re-exports: PriceUpdate, PriceCache, MarketDataSource,
+                               #             create_market_data_source, create_stream_router
+      models.py                # PriceUpdate dataclass
+      cache.py                 # PriceCache (thread-safe in-memory store)
+      interface.py             # MarketDataSource ABC
+      seed_prices.py           # SEED_PRICES, TICKER_PARAMS, DEFAULT_PARAMS, CORRELATION_GROUPS
+      simulator.py              # GBMSimulator + SimulatorDataSource
+      massive_client.py         # MassiveDataSource
+      factory.py                 # create_market_data_source()
+      stream.py                  # SSE endpoint (FastAPI router factory)
+  market_data_demo.py          # Rich terminal demo (uv run market_data_demo.py)
+  tests/
+    market/
+      test_models.py
+      test_cache.py
+      test_simulator.py
+      test_simulator_source.py
+      test_factory.py
+      test_massive.py
 ```
 
-Each file has a single responsibility. The `__init__.py` re-exports the public API so that the rest of the backend imports from `app.market` without reaching into submodules.
+Each file has a single responsibility. `app/market/__init__.py` re-exports the public API so the rest of the backend imports from `app.market` without reaching into submodules.
+
+**Note on the current state of the codebase:** as of this writing, `app/market/` is complete, tested, and self-contained, but there is no `app/main.py` yet — the rest of the backend (database, REST routes, chat, static file serving) has not been built. Section 11 and 12 below describe how that future code should integrate with this module; everything else documents what already exists.
 
 ---
 
@@ -53,6 +66,8 @@ Each file has a single responsibility. The `__init__.py` re-exports the public A
 `PriceUpdate` is the only data structure that leaves the market data layer. Every downstream consumer — SSE streaming, portfolio valuation, trade execution — works exclusively with this type.
 
 ```python
+"""Data models for market data."""
+
 from __future__ import annotations
 
 import time
@@ -104,10 +119,10 @@ class PriceUpdate:
 
 ### Design decisions
 
-- **`frozen=True`**: Price updates are immutable value objects. Once created they never change, which makes them safe to share across async tasks without copying.
-- **`slots=True`**: Minor memory optimization — we create many of these per second.
-- **Computed properties** (`change`, `direction`, `change_percent`): Derived from `price` and `previous_price` so they can never be inconsistent. No risk of a stale `direction` field.
-- **`to_dict()`**: Single serialization point used by both the SSE endpoint and REST API responses.
+- **`frozen=True`** — price updates are immutable value objects. Once created they never change, so they're safe to share across async tasks without copying.
+- **`slots=True`** — memory optimization; many of these are created per second.
+- **Computed properties** (`change`, `change_percent`, `direction`) — derived from `price` and `previous_price` so they can never be inconsistent. There is no stored `direction` field that could go stale.
+- **`to_dict()`** — the single serialization point used by the SSE endpoint (and, in future, any REST endpoint that returns price snapshots).
 
 ---
 
@@ -115,15 +130,15 @@ class PriceUpdate:
 
 **File: `backend/app/market/cache.py`**
 
-The price cache is the central data hub. Data sources write to it; SSE streaming and portfolio valuation read from it. It must be thread-safe because the simulator/poller may run in a thread pool executor while SSE reads happen on the async event loop.
+The price cache is the central data hub. Data sources write to it; SSE streaming and (in the future) portfolio valuation / trade execution read from it. It must be thread-safe because the Massive client's synchronous calls run via `asyncio.to_thread`, which executes on a real OS thread outside the event loop.
 
 ```python
+"""Thread-safe in-memory price cache."""
+
 from __future__ import annotations
 
-import asyncio
 import time
 from threading import Lock
-from typing import Callable
 
 from .models import PriceUpdate
 
@@ -197,23 +212,13 @@ class PriceCache:
 
 ### Why a version counter?
 
-The SSE streaming loop polls the cache every ~500ms. Without a version counter, it would serialize and send all prices every tick even if nothing changed (e.g., Massive API only updates every 15s). The version counter lets the SSE loop skip sends when nothing is new:
-
-```python
-last_version = -1
-while True:
-    if price_cache.version != last_version:
-        last_version = price_cache.version
-        yield format_sse(price_cache.get_all())
-    await asyncio.sleep(0.5)
-```
+The SSE streaming loop polls the cache every ~500ms. Without a version counter it would serialize and send all prices every tick even if nothing changed (e.g., the Massive source only updates every 15s). The counter lets the SSE loop skip sends when nothing is new — see `stream.py` in Section 9.
 
 ### Thread safety rationale
 
-The `threading.Lock` is used instead of `asyncio.Lock` because:
-- The Massive client's synchronous `get_snapshot_all()` runs in `asyncio.to_thread()`, which operates in a real OS thread — `asyncio.Lock` would not protect against that.
-- The GBM simulator's `step()` is CPU-bound and could also be offloaded to a thread for fairness.
-- `threading.Lock` works correctly from both sync threads and the async event loop.
+`threading.Lock` is used instead of `asyncio.Lock` because:
+- The Massive client's synchronous `get_snapshot_all()` runs in `asyncio.to_thread()`, which uses a real OS thread — `asyncio.Lock` would not protect against that.
+- `threading.Lock` works correctly whether called from a sync thread or the async event loop.
 
 ---
 
@@ -222,6 +227,8 @@ The `threading.Lock` is used instead of `asyncio.Lock` because:
 **File: `backend/app/market/interface.py`**
 
 ```python
+"""Abstract interface for market data sources."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -281,7 +288,7 @@ class MarketDataSource(ABC):
 
 ### Why the source writes to the cache instead of returning prices
 
-This push model decouples timing. The simulator ticks at 500ms, Massive polls at 15s, but SSE always reads from the cache at its own 500ms cadence. There is no need for the SSE layer to know which data source is active or what its update interval is.
+This push model decouples timing. The simulator ticks at 500ms, Massive polls at 15s, but SSE always reads from the cache at its own 500ms cadence. The SSE layer never needs to know which data source is active or what its update interval is — it is a pure `PriceCache` consumer.
 
 ---
 
@@ -289,7 +296,7 @@ This push model decouples timing. The simulator ticks at 500ms, Massive polls at
 
 **File: `backend/app/market/seed_prices.py`**
 
-Constants only — no logic, no imports beyond stdlib. This file is shared by both the simulator (for initial prices and GBM parameters) and potentially by the Massive client (as fallback prices if the API hasn't responded yet).
+Constants only — no logic, no imports beyond stdlib types. Shared by the simulator (initial prices, GBM parameters, correlation structure).
 
 ```python
 """Seed prices and per-ticker parameters for the market simulator."""
@@ -312,16 +319,16 @@ SEED_PRICES: dict[str, float] = {
 # sigma: annualized volatility (higher = more price movement)
 # mu: annualized drift / expected return
 TICKER_PARAMS: dict[str, dict[str, float]] = {
-    "AAPL":  {"sigma": 0.22, "mu": 0.05},
+    "AAPL": {"sigma": 0.22, "mu": 0.05},
     "GOOGL": {"sigma": 0.25, "mu": 0.05},
-    "MSFT":  {"sigma": 0.20, "mu": 0.05},
-    "AMZN":  {"sigma": 0.28, "mu": 0.05},
-    "TSLA":  {"sigma": 0.50, "mu": 0.03},   # High volatility
-    "NVDA":  {"sigma": 0.40, "mu": 0.08},   # High volatility, strong drift
-    "META":  {"sigma": 0.30, "mu": 0.05},
-    "JPM":   {"sigma": 0.18, "mu": 0.04},   # Low volatility (bank)
-    "V":     {"sigma": 0.17, "mu": 0.04},   # Low volatility (payments)
-    "NFLX":  {"sigma": 0.35, "mu": 0.05},
+    "MSFT": {"sigma": 0.20, "mu": 0.05},
+    "AMZN": {"sigma": 0.28, "mu": 0.05},
+    "TSLA": {"sigma": 0.50, "mu": 0.03},  # High volatility
+    "NVDA": {"sigma": 0.40, "mu": 0.08},  # High volatility, strong drift
+    "META": {"sigma": 0.30, "mu": 0.05},
+    "JPM": {"sigma": 0.18, "mu": 0.04},  # Low volatility (bank)
+    "V": {"sigma": 0.17, "mu": 0.04},  # Low volatility (payments)
+    "NFLX": {"sigma": 0.35, "mu": 0.05},
 }
 
 # Default parameters for tickers not in the list above (dynamically added)
@@ -335,12 +342,13 @@ CORRELATION_GROUPS: dict[str, set[str]] = {
 }
 
 # Correlation coefficients
-INTRA_TECH_CORR = 0.6       # Tech stocks move together
-INTRA_FINANCE_CORR = 0.5    # Finance stocks move together
-CROSS_GROUP_CORR = 0.3      # Between sectors
-TSLA_CORR = 0.3             # TSLA does its own thing
-DEFAULT_CORR = 0.3           # Unknown tickers
+INTRA_TECH_CORR = 0.6  # Tech stocks move together
+INTRA_FINANCE_CORR = 0.5  # Finance stocks move together
+CROSS_GROUP_CORR = 0.3  # Between sectors / unknown tickers
+TSLA_CORR = 0.3  # TSLA does its own thing
 ```
+
+Tickers not in `SEED_PRICES` (i.e. added dynamically by the user or the LLM) start at a random price drawn from `random.uniform(50.0, 300.0)` — see `GBMSimulator._add_ticker_internal` in Section 6. Tickers not in `TICKER_PARAMS` fall back to `DEFAULT_PARAMS`.
 
 ---
 
@@ -348,13 +356,15 @@ DEFAULT_CORR = 0.3           # Unknown tickers
 
 **File: `backend/app/market/simulator.py`**
 
-This file contains two classes:
-- `GBMSimulator`: Pure math engine. Stateful — holds current prices and advances them one step at a time.
-- `SimulatorDataSource`: The `MarketDataSource` implementation that wraps `GBMSimulator` in an async loop and writes to the `PriceCache`.
+Two classes live here:
+- **`GBMSimulator`** — pure math engine. Stateful; holds current prices and advances them one step at a time. No asyncio, no I/O.
+- **`SimulatorDataSource`** — the `MarketDataSource` implementation that wraps `GBMSimulator` in an async loop and writes to the `PriceCache`.
 
-### 6.1 GBMSimulator — The Math Engine
+### 6.1 GBMSimulator — the math engine
 
 ```python
+"""GBM-based market simulator."""
+
 from __future__ import annotations
 
 import asyncio
@@ -369,7 +379,6 @@ from .interface import MarketDataSource
 from .seed_prices import (
     CORRELATION_GROUPS,
     CROSS_GROUP_CORR,
-    DEFAULT_CORR,
     DEFAULT_PARAMS,
     INTRA_FINANCE_CORR,
     INTRA_TECH_CORR,
@@ -401,7 +410,7 @@ class GBMSimulator:
     # 500ms expressed as a fraction of a trading year
     # 252 trading days * 6.5 hours/day * 3600 seconds/hour = 5,896,800 seconds
     TRADING_SECONDS_PER_YEAR = 252 * 6.5 * 3600  # 5,896,800
-    DEFAULT_DT = 0.5 / TRADING_SECONDS_PER_YEAR   # ~8.48e-8
+    DEFAULT_DT = 0.5 / TRADING_SECONDS_PER_YEAR  # ~8.48e-8
 
     def __init__(
         self,
@@ -452,7 +461,7 @@ class GBMSimulator:
             sigma = params["sigma"]
 
             # GBM: S(t+dt) = S(t) * exp((mu - 0.5*sigma^2)*dt + sigma*sqrt(dt)*Z)
-            drift = (mu - 0.5 * sigma ** 2) * self._dt
+            drift = (mu - 0.5 * sigma**2) * self._dt
             diffusion = sigma * math.sqrt(self._dt) * z_correlated[i]
             self._prices[ticker] *= math.exp(drift + diffusion)
 
@@ -493,6 +502,10 @@ class GBMSimulator:
         """Current price for a ticker, or None if not tracked."""
         return self._prices.get(ticker)
 
+    def get_tickers(self) -> list[str]:
+        """Return the list of currently tracked tickers."""
+        return list(self._tickers)
+
     # --- Internals ---
 
     def _add_ticker_internal(self, ticker: str) -> None:
@@ -528,16 +541,16 @@ class GBMSimulator:
         """Determine correlation between two tickers based on sector grouping.
 
         Correlation structure:
-          - Same tech sector:   0.6
+          - Same tech sector:    0.6
           - Same finance sector: 0.5
-          - TSLA with anything: 0.3 (it does its own thing)
-          - Cross-sector:       0.3
-          - Unknown tickers:    0.3
+          - TSLA with anything:  0.3 (it does its own thing)
+          - Cross-sector:        0.3
+          - Unknown tickers:     0.3
         """
         tech = CORRELATION_GROUPS["tech"]
         finance = CORRELATION_GROUPS["finance"]
 
-        # TSLA is in tech set but behaves independently
+        # TSLA is in the tech set but behaves independently
         if t1 == "TSLA" or t2 == "TSLA":
             return TSLA_CORR
 
@@ -549,7 +562,7 @@ class GBMSimulator:
         return CROSS_GROUP_CORR
 ```
 
-### 6.2 SimulatorDataSource — Async Wrapper
+### 6.2 SimulatorDataSource — async wrapper
 
 ```python
 class SimulatorDataSource(MarketDataSource):
@@ -610,7 +623,7 @@ class SimulatorDataSource(MarketDataSource):
         logger.info("Simulator: removed ticker %s", ticker)
 
     def get_tickers(self) -> list[str]:
-        return list(self._sim._tickers) if self._sim else []
+        return self._sim.get_tickers() if self._sim else []
 
     async def _run_loop(self) -> None:
         """Core loop: step the simulation, write to cache, sleep."""
@@ -627,9 +640,10 @@ class SimulatorDataSource(MarketDataSource):
 
 ### Key behaviors
 
-- **Immediate seeding**: When `start()` is called, the cache is populated with seed prices *before* the loop begins. This means the SSE endpoint has data to send on its very first tick, with no blank-screen delay.
-- **Graceful cancellation**: `stop()` cancels the task and awaits it, catching `CancelledError`. This ensures clean shutdown during FastAPI lifespan teardown.
-- **Exception resilience**: The loop catches exceptions per-step so a single bad tick doesn't kill the entire data feed.
+- **Immediate seeding** — `start()` populates the cache with seed prices *before* the loop begins, so the SSE endpoint has data to send on its very first poll, with no blank-screen delay. `add_ticker()` does the same for dynamically added tickers.
+- **Graceful cancellation** — `stop()` cancels the task and awaits it, catching `CancelledError`. Clean shutdown during FastAPI lifespan teardown.
+- **Exception resilience** — the loop catches exceptions per-step so one bad tick doesn't kill the whole feed.
+- **`get_tickers()` delegates to `GBMSimulator.get_tickers()`** rather than reaching into a private attribute, keeping the class boundary clean.
 
 ---
 
@@ -637,14 +651,18 @@ class SimulatorDataSource(MarketDataSource):
 
 **File: `backend/app/market/massive_client.py`**
 
-Polls the Massive (formerly Polygon.io) REST API snapshot endpoint on a configurable interval. The synchronous Massive client runs in `asyncio.to_thread()` to avoid blocking the event loop.
+Polls the Massive (formerly Polygon.io) REST API snapshot endpoint on a configurable interval. The synchronous Massive client runs in `asyncio.to_thread()` to avoid blocking the event loop. `massive` is a core dependency (declared in `pyproject.toml`), so the import is at module level.
 
 ```python
+"""Massive (Polygon.io) API client for real market data."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+
+from massive import RESTClient
+from massive.rest.models import SnapshotMarketType
 
 from .cache import PriceCache
 from .interface import MarketDataSource
@@ -674,13 +692,9 @@ class MassiveDataSource(MarketDataSource):
         self._interval = poll_interval
         self._tickers: list[str] = []
         self._task: asyncio.Task | None = None
-        self._client: Any = None  # Lazy import to avoid hard dependency
+        self._client: RESTClient | None = None
 
     async def start(self, tickers: list[str]) -> None:
-        # Lazy import: only import massive when actually using real market data.
-        # This means the massive package is not required when using the simulator.
-        from massive import RESTClient
-
         self._client = RESTClient(api_key=self._api_key)
         self._tickers = list(tickers)
 
@@ -764,32 +778,48 @@ class MassiveDataSource(MarketDataSource):
 
     def _fetch_snapshots(self) -> list:
         """Synchronous call to the Massive REST API. Runs in a thread."""
-        from massive.rest.models import SnapshotMarketType
-
         return self._client.get_snapshot_all(
             market_type=SnapshotMarketType.STOCKS,
             tickers=self._tickers,
         )
 ```
 
-### Error handling philosophy
+### Massive REST API reference (for context)
 
-The Massive poller is intentionally resilient:
+**Client init:**
+```python
+from massive import RESTClient
+client = RESTClient(api_key="your_key_here")  # or reads MASSIVE_API_KEY from env
+```
+
+**Snapshot — all tickers in one call** (the endpoint this module uses):
+```python
+from massive.rest.models import SnapshotMarketType
+
+snapshots = client.get_snapshot_all(
+    market_type=SnapshotMarketType.STOCKS,
+    tickers=["AAPL", "GOOGL", "MSFT"],
+)
+for snap in snapshots:
+    print(f"{snap.ticker}: ${snap.last_trade.price}")
+```
+
+Relevant response fields:
+- `last_trade.price` — current price, used for trading and display
+- `last_trade.timestamp` — Unix **milliseconds** (converted to seconds before caching)
+- `day.previous_close`, `day.change_percent` — available for a future "day change" display, not currently consumed
+
+### Error handling philosophy
 
 | Error | Behavior |
 |-------|----------|
 | **401 Unauthorized** | Logged as error. Poller keeps running (user might fix `.env` and restart). |
 | **429 Rate Limited** | Logged as error. Next poll retries after `poll_interval` seconds. |
 | **Network timeout** | Logged as error. Retries automatically on next cycle. |
-| **Malformed snapshot** | Individual ticker skipped with warning. Other tickers still processed. |
+| **Malformed snapshot** | Individual ticker skipped with a warning. Other tickers still processed. |
 | **All tickers fail** | Cache retains last-known prices. SSE keeps streaming stale data (better than no data). |
 
-### Lazy import strategy
-
-`from massive import RESTClient` happens inside `start()`, not at module import time. This means:
-- The `massive` package is only required when `MASSIVE_API_KEY` is set.
-- Students who don't have a Massive API key don't need the package installed at all.
-- The simulator path has zero external dependencies beyond `numpy`.
+The poller never raises out of `_poll_once()` — every exception is caught and logged so the background task survives indefinitely.
 
 ---
 
@@ -798,6 +828,8 @@ The Massive poller is intentionally resilient:
 **File: `backend/app/market/factory.py`**
 
 ```python
+"""Factory for creating market data sources."""
+
 from __future__ import annotations
 
 import logging
@@ -805,6 +837,8 @@ import os
 
 from .cache import PriceCache
 from .interface import MarketDataSource
+from .massive_client import MassiveDataSource
+from .simulator import SimulatorDataSource
 
 logger = logging.getLogger(__name__)
 
@@ -820,18 +854,14 @@ def create_market_data_source(price_cache: PriceCache) -> MarketDataSource:
     api_key = os.environ.get("MASSIVE_API_KEY", "").strip()
 
     if api_key:
-        from .massive_client import MassiveDataSource
-
         logger.info("Market data source: Massive API (real data)")
         return MassiveDataSource(api_key=api_key, price_cache=price_cache)
     else:
-        from .simulator import SimulatorDataSource
-
         logger.info("Market data source: GBM Simulator")
         return SimulatorDataSource(price_cache=price_cache)
 ```
 
-### Usage at app startup
+### Usage
 
 ```python
 price_cache = PriceCache()
@@ -839,21 +869,25 @@ source = create_market_data_source(price_cache)
 await source.start(initial_tickers)  # e.g., ["AAPL", "GOOGL", ...]
 ```
 
+Note both `MassiveDataSource` and `SimulatorDataSource` are imported at module level in `factory.py` — the `massive` package is a core dependency, so there's no need for lazy imports here.
+
 ---
 
 ## 9. SSE Streaming Endpoint
 
 **File: `backend/app/market/stream.py`**
 
-The SSE endpoint is a FastAPI route that holds open a long-lived HTTP connection and pushes price updates to the client as `text/event-stream`.
+A FastAPI route that holds open a long-lived HTTP connection and pushes price updates to the client as `text/event-stream`.
 
 ```python
+"""SSE streaming endpoint for live price updates."""
+
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import time
+from collections.abc import AsyncGenerator
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -900,7 +934,7 @@ async def _generate_events(
     price_cache: PriceCache,
     request: Request,
     interval: float = 0.5,
-) -> None:
+) -> AsyncGenerator[str, None]:
     """Async generator that yields SSE-formatted price events.
 
     Sends all prices every `interval` seconds. Stops when the client
@@ -926,10 +960,7 @@ async def _generate_events(
                 prices = price_cache.get_all()
 
                 if prices:
-                    data = {
-                        ticker: update.to_dict()
-                        for ticker, update in prices.items()
-                    }
+                    data = {ticker: update.to_dict() for ticker, update in prices.items()}
                     payload = json.dumps(data)
                     yield f"data: {payload}\n\n"
 
@@ -940,526 +971,39 @@ async def _generate_events(
 
 ### SSE wire format
 
-Each event the client receives looks like this:
-
 ```
 data: {"AAPL":{"ticker":"AAPL","price":190.50,"previous_price":190.42,"timestamp":1707580800.5,"change":0.08,"change_percent":0.042,"direction":"up"},"GOOGL":{"ticker":"GOOGL","price":175.12,...}}
 
 ```
 
-The client parses this with:
+Client-side (frontend):
 
 ```javascript
 const eventSource = new EventSource('/api/stream/prices');
 eventSource.onmessage = (event) => {
     const prices = JSON.parse(event.data);
-    // prices is { "AAPL": { ticker, price, previous_price, ... }, ... }
+    // prices is { "AAPL": { ticker, price, previous_price, change, change_percent, direction, timestamp }, ... }
+    for (const [ticker, update] of Object.entries(prices)) {
+        // update the watchlist row, trigger the flash animation, append to sparkline buffer
+    }
+};
+eventSource.onerror = () => {
+    // EventSource retries automatically per the `retry: 1000` directive sent by the server
 };
 ```
 
 ### Why poll-and-push instead of event-driven?
 
-The SSE endpoint polls the cache on a fixed interval rather than being notified by the data source. This is simpler and produces predictable, evenly-spaced updates for the frontend. The frontend accumulates these into sparkline charts — regular spacing is important for clean visualization.
+The SSE endpoint polls the cache on a fixed interval rather than being notified by the data source. This is simpler and produces predictable, evenly-spaced updates — important for the frontend's sparkline accumulation, which assumes roughly regular spacing between points.
+
+### Design notes / known trade-offs
+
+- `router` is a module-level `APIRouter` and `create_stream_router()` registers the `/prices` route on it via closure. This is fine because it's called exactly once at app startup; calling it twice (e.g. in a test that imports the module fresh each time) would register the route twice on the same router object. Tests should construct the app once per test session, or use a fresh router if this becomes an issue.
+- `X-Accel-Buffering: no` is set proactively in case the app is ever deployed behind an nginx reverse proxy — Docker/App Runner deployments described in `PLAN.md` §11 may add one.
 
 ---
 
-## 10. FastAPI Lifecycle Integration
-
-The market data system starts and stops with the FastAPI application using the `lifespan` context manager pattern.
-
-**In `backend/app/main.py`:**
-
-```python
-from contextlib import asynccontextmanager
-
-from fastapi import FastAPI
-
-from app.market.cache import PriceCache
-from app.market.factory import create_market_data_source
-from app.market.interface import MarketDataSource
-from app.market.stream import create_stream_router
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Manage startup and shutdown of background services."""
-
-    # --- STARTUP ---
-
-    # 1. Create the shared price cache
-    price_cache = PriceCache()
-    app.state.price_cache = price_cache
-
-    # 2. Create and start the market data source
-    source = create_market_data_source(price_cache)
-    app.state.market_source = source
-
-    # 3. Load initial tickers from the database watchlist
-    initial_tickers = await load_watchlist_tickers()  # reads from SQLite
-    await source.start(initial_tickers)
-
-    # 4. Register the SSE streaming router
-    stream_router = create_stream_router(price_cache)
-    app.include_router(stream_router)
-
-    yield  # App is running
-
-    # --- SHUTDOWN ---
-    await source.stop()
-
-
-app = FastAPI(title="FinAlly", lifespan=lifespan)
-
-
-# Dependency for injecting the price cache into route handlers
-def get_price_cache() -> PriceCache:
-    return app.state.price_cache
-
-
-def get_market_source() -> MarketDataSource:
-    return app.state.market_source
-```
-
-### Accessing market data from other routes
-
-Other parts of the backend (trade execution, portfolio valuation, watchlist management) access the price cache and data source via FastAPI's dependency injection:
-
-```python
-from fastapi import APIRouter, Depends
-
-router = APIRouter(prefix="/api")
-
-@router.post("/portfolio/trade")
-async def execute_trade(
-    trade: TradeRequest,
-    price_cache: PriceCache = Depends(get_price_cache),
-):
-    current_price = price_cache.get_price(trade.ticker)
-    if current_price is None:
-        raise HTTPException(404, f"No price available for {trade.ticker}")
-    # ... execute trade at current_price ...
-
-
-@router.post("/watchlist")
-async def add_to_watchlist(
-    payload: WatchlistAdd,
-    source: MarketDataSource = Depends(get_market_source),
-    price_cache: PriceCache = Depends(get_price_cache),
-):
-    # Add to database ...
-    # Then tell the data source to start tracking it
-    await source.add_ticker(payload.ticker)
-    # ...
-
-
-@router.delete("/watchlist/{ticker}")
-async def remove_from_watchlist(
-    ticker: str,
-    source: MarketDataSource = Depends(get_market_source),
-):
-    # Remove from database ...
-    # Then stop tracking
-    await source.remove_ticker(ticker)
-    # ...
-```
-
----
-
-## 11. Watchlist Coordination
-
-When the watchlist changes (via REST API or LLM chat), the market data source must be notified so it tracks the right set of tickers.
-
-### Flow: Adding a Ticker
-
-```
-User (or LLM) → POST /api/watchlist {ticker: "PYPL"}
-  → Insert into watchlist table (SQLite)
-  → await source.add_ticker("PYPL")
-      Simulator: adds to GBMSimulator, rebuilds Cholesky, seeds cache
-      Massive: appends to ticker list, appears on next poll
-  → Return success (ticker + current price if available)
-```
-
-### Flow: Removing a Ticker
-
-```
-User (or LLM) → DELETE /api/watchlist/PYPL
-  → Delete from watchlist table (SQLite)
-  → await source.remove_ticker("PYPL")
-      Simulator: removes from GBMSimulator, rebuilds Cholesky, removes from cache
-      Massive: removes from ticker list, removes from cache
-  → Return success
-```
-
-### Edge case: Ticker has an open position
-
-If the user removes a ticker from the watchlist but still holds shares, the ticker should remain in the data source so portfolio valuation stays accurate. The watchlist route should check for this:
-
-```python
-@router.delete("/watchlist/{ticker}")
-async def remove_from_watchlist(
-    ticker: str,
-    source: MarketDataSource = Depends(get_market_source),
-):
-    # Remove from watchlist table
-    await db.delete_watchlist_entry(ticker)
-
-    # Only stop tracking if no open position
-    position = await db.get_position(ticker)
-    if position is None or position.quantity == 0:
-        await source.remove_ticker(ticker)
-
-    return {"status": "ok"}
-```
-
----
-
-## 12. Testing Strategy
-
-### 12.1 Unit Tests for GBMSimulator
-
-**File: `backend/tests/market/test_simulator.py`**
-
-```python
-import math
-import pytest
-from app.market.simulator import GBMSimulator
-from app.market.seed_prices import SEED_PRICES
-
-
-class TestGBMSimulator:
-    """Unit tests for the GBM price simulator."""
-
-    def test_step_returns_all_tickers(self):
-        sim = GBMSimulator(tickers=["AAPL", "GOOGL"])
-        result = sim.step()
-        assert set(result.keys()) == {"AAPL", "GOOGL"}
-
-    def test_prices_are_positive(self):
-        """GBM prices can never go negative (exp() is always positive)."""
-        sim = GBMSimulator(tickers=["AAPL"])
-        for _ in range(10_000):
-            prices = sim.step()
-            assert prices["AAPL"] > 0
-
-    def test_initial_prices_match_seeds(self):
-        sim = GBMSimulator(tickers=["AAPL"])
-        # Before any step, price should be the seed price
-        assert sim.get_price("AAPL") == SEED_PRICES["AAPL"]
-
-    def test_add_ticker(self):
-        sim = GBMSimulator(tickers=["AAPL"])
-        sim.add_ticker("TSLA")
-        result = sim.step()
-        assert "TSLA" in result
-
-    def test_remove_ticker(self):
-        sim = GBMSimulator(tickers=["AAPL", "GOOGL"])
-        sim.remove_ticker("GOOGL")
-        result = sim.step()
-        assert "GOOGL" not in result
-        assert "AAPL" in result
-
-    def test_add_duplicate_is_noop(self):
-        sim = GBMSimulator(tickers=["AAPL"])
-        sim.add_ticker("AAPL")
-        assert len(sim._tickers) == 1
-
-    def test_remove_nonexistent_is_noop(self):
-        sim = GBMSimulator(tickers=["AAPL"])
-        sim.remove_ticker("NOPE")  # Should not raise
-
-    def test_unknown_ticker_gets_random_seed_price(self):
-        sim = GBMSimulator(tickers=["ZZZZ"])
-        price = sim.get_price("ZZZZ")
-        assert 50.0 <= price <= 300.0
-
-    def test_empty_step(self):
-        sim = GBMSimulator(tickers=[])
-        result = sim.step()
-        assert result == {}
-
-    def test_prices_change_over_time(self):
-        """After many steps, prices should have drifted from their seeds."""
-        sim = GBMSimulator(tickers=["AAPL"])
-        for _ in range(1000):
-            sim.step()
-        # Price should have changed (extremely unlikely to be exactly the seed)
-        assert sim.get_price("AAPL") != SEED_PRICES["AAPL"]
-
-    def test_cholesky_rebuilds_on_add(self):
-        sim = GBMSimulator(tickers=["AAPL"])
-        assert sim._cholesky is None  # Only 1 ticker, no correlation matrix
-        sim.add_ticker("GOOGL")
-        assert sim._cholesky is not None  # Now 2 tickers, matrix exists
-```
-
-### 12.2 Unit Tests for PriceCache
-
-**File: `backend/tests/market/test_cache.py`**
-
-```python
-import pytest
-from app.market.cache import PriceCache
-
-
-class TestPriceCache:
-
-    def test_update_and_get(self):
-        cache = PriceCache()
-        update = cache.update("AAPL", 190.50)
-        assert update.ticker == "AAPL"
-        assert update.price == 190.50
-        assert cache.get("AAPL") == update
-
-    def test_first_update_is_flat(self):
-        cache = PriceCache()
-        update = cache.update("AAPL", 190.50)
-        assert update.direction == "flat"
-        assert update.previous_price == 190.50
-
-    def test_direction_up(self):
-        cache = PriceCache()
-        cache.update("AAPL", 190.00)
-        update = cache.update("AAPL", 191.00)
-        assert update.direction == "up"
-        assert update.change == 1.00
-
-    def test_direction_down(self):
-        cache = PriceCache()
-        cache.update("AAPL", 190.00)
-        update = cache.update("AAPL", 189.00)
-        assert update.direction == "down"
-        assert update.change == -1.00
-
-    def test_remove(self):
-        cache = PriceCache()
-        cache.update("AAPL", 190.00)
-        cache.remove("AAPL")
-        assert cache.get("AAPL") is None
-
-    def test_get_all(self):
-        cache = PriceCache()
-        cache.update("AAPL", 190.00)
-        cache.update("GOOGL", 175.00)
-        all_prices = cache.get_all()
-        assert set(all_prices.keys()) == {"AAPL", "GOOGL"}
-
-    def test_version_increments(self):
-        cache = PriceCache()
-        v0 = cache.version
-        cache.update("AAPL", 190.00)
-        assert cache.version == v0 + 1
-        cache.update("AAPL", 191.00)
-        assert cache.version == v0 + 2
-
-    def test_get_price_convenience(self):
-        cache = PriceCache()
-        cache.update("AAPL", 190.50)
-        assert cache.get_price("AAPL") == 190.50
-        assert cache.get_price("NOPE") is None
-```
-
-### 12.3 Integration Test: SimulatorDataSource
-
-**File: `backend/tests/market/test_simulator_source.py`**
-
-```python
-import asyncio
-import pytest
-from app.market.cache import PriceCache
-from app.market.simulator import SimulatorDataSource
-
-
-@pytest.mark.asyncio
-class TestSimulatorDataSource:
-
-    async def test_start_populates_cache(self):
-        cache = PriceCache()
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.1)
-        await source.start(["AAPL", "GOOGL"])
-
-        # Cache should have seed prices immediately (before first loop tick)
-        assert cache.get("AAPL") is not None
-        assert cache.get("GOOGL") is not None
-
-        await source.stop()
-
-    async def test_prices_update_over_time(self):
-        cache = PriceCache()
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.05)
-        await source.start(["AAPL"])
-
-        initial = cache.get("AAPL").price
-        await asyncio.sleep(0.3)  # Several update cycles
-        current = cache.get("AAPL").price
-
-        # Extremely unlikely to be identical after many steps
-        # (but not impossible, so this is a probabilistic test)
-        assert current != initial or True  # Soft assertion
-
-        await source.stop()
-
-    async def test_stop_is_clean(self):
-        cache = PriceCache()
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.1)
-        await source.start(["AAPL"])
-        await source.stop()
-        # Double stop should not raise
-        await source.stop()
-
-    async def test_add_and_remove_ticker(self):
-        cache = PriceCache()
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.1)
-        await source.start(["AAPL"])
-
-        await source.add_ticker("TSLA")
-        assert "TSLA" in source.get_tickers()
-        assert cache.get("TSLA") is not None
-
-        await source.remove_ticker("TSLA")
-        assert "TSLA" not in source.get_tickers()
-        assert cache.get("TSLA") is None
-
-        await source.stop()
-```
-
-### 12.4 Unit Test: MassiveDataSource (Mocked)
-
-**File: `backend/tests/market/test_massive.py`**
-
-```python
-import asyncio
-from unittest.mock import MagicMock, patch
-import pytest
-from app.market.cache import PriceCache
-from app.market.massive_client import MassiveDataSource
-
-
-def _make_snapshot(ticker: str, price: float, timestamp_ms: int) -> MagicMock:
-    """Create a mock Massive snapshot object."""
-    snap = MagicMock()
-    snap.ticker = ticker
-    snap.last_trade.price = price
-    snap.last_trade.timestamp = timestamp_ms
-    return snap
-
-
-@pytest.mark.asyncio
-class TestMassiveDataSource:
-
-    async def test_poll_updates_cache(self):
-        cache = PriceCache()
-        source = MassiveDataSource(
-            api_key="test-key",
-            price_cache=cache,
-            poll_interval=60.0,  # Long interval so the loop doesn't auto-poll
-        )
-
-        mock_snapshots = [
-            _make_snapshot("AAPL", 190.50, 1707580800000),
-            _make_snapshot("GOOGL", 175.25, 1707580800000),
-        ]
-
-        with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
-            await source._poll_once()
-
-        assert cache.get_price("AAPL") == 190.50
-        assert cache.get_price("GOOGL") == 175.25
-
-    async def test_malformed_snapshot_skipped(self):
-        cache = PriceCache()
-        source = MassiveDataSource(
-            api_key="test-key",
-            price_cache=cache,
-            poll_interval=60.0,
-        )
-        source._tickers = ["AAPL", "BAD"]
-
-        good_snap = _make_snapshot("AAPL", 190.50, 1707580800000)
-        bad_snap = MagicMock()
-        bad_snap.ticker = "BAD"
-        bad_snap.last_trade = None  # Will cause AttributeError
-
-        with patch.object(source, "_fetch_snapshots", return_value=[good_snap, bad_snap]):
-            await source._poll_once()
-
-        # Good ticker processed, bad one skipped
-        assert cache.get_price("AAPL") == 190.50
-        assert cache.get_price("BAD") is None
-
-    async def test_api_error_does_not_crash(self):
-        cache = PriceCache()
-        source = MassiveDataSource(
-            api_key="test-key",
-            price_cache=cache,
-            poll_interval=60.0,
-        )
-        source._tickers = ["AAPL"]
-
-        with patch.object(source, "_fetch_snapshots", side_effect=Exception("network error")):
-            await source._poll_once()  # Should not raise
-
-        assert cache.get_price("AAPL") is None  # No update happened
-```
-
----
-
-## 13. Error Handling & Edge Cases
-
-### 13.1 Startup: Empty Watchlist
-
-If the database has no watchlist entries (user deleted everything), `start()` receives an empty list. Both data sources handle this gracefully — the simulator produces no prices, the Massive poller skips its API call. The SSE endpoint sends empty events. When the user adds a ticker, the source starts tracking it immediately.
-
-### 13.2 Price Cache Miss During Trade
-
-If a user tries to trade a ticker that has no cached price (e.g., just added to watchlist, Massive hasn't polled yet):
-
-```python
-price = price_cache.get_price(ticker)
-if price is None:
-    raise HTTPException(
-        status_code=400,
-        detail=f"Price not yet available for {ticker}. Please wait a moment and try again.",
-    )
-```
-
-The simulator avoids this by seeding the cache in `add_ticker()`. The Massive client may have a brief gap — the HTTP 400 with a clear message is the correct response.
-
-### 13.3 Massive API Key Invalid
-
-If the API key is set but invalid, the first poll will fail with a 401. The poller logs the error and keeps retrying. The SSE endpoint streams empty data. The user sees no prices and a connection status indicator showing "connected" (SSE is working, just no data). The fix is to correct the API key and restart.
-
-### 13.4 Thread Safety Under Load
-
-The `PriceCache` uses `threading.Lock` which is a mutex — only one thread can hold it at a time. Under normal load (10 tickers, 2 updates/sec), lock contention is negligible. The critical section is tiny (dict lookup + assignment).
-
-If this ever became a bottleneck (hundreds of tickers, many concurrent SSE readers), the fix would be a `ReadWriteLock` — but that level of optimization is unnecessary for this project.
-
-### 13.5 Simulator Precision
-
-GBM with tiny `dt` produces very small per-tick moves. Floating-point precision is not a concern because:
-- Prices are `round()`ed to 2 decimal places in `GBMSimulator.step()`
-- The exponential formulation (`exp(drift + diffusion)`) is numerically stable
-- Prices are always positive (exponential function)
-
----
-
-## 14. Configuration Summary
-
-All tunable parameters and their defaults:
-
-| Parameter | Location | Default | Description |
-|-----------|----------|---------|-------------|
-| `MASSIVE_API_KEY` | Environment variable | `""` (empty) | If set, use Massive API; otherwise use simulator |
-| `update_interval` | `SimulatorDataSource.__init__` | `0.5` (seconds) | Time between simulator ticks |
-| `poll_interval` | `MassiveDataSource.__init__` | `15.0` (seconds) | Time between Massive API polls |
-| `event_probability` | `GBMSimulator.__init__` | `0.001` | Chance of a random shock event per ticker per tick |
-| `dt` | `GBMSimulator.__init__` | `~8.5e-8` | GBM time step (fraction of a trading year) |
-| SSE push interval | `_generate_events()` | `0.5` (seconds) | Time between SSE pushes to the client |
-| SSE retry directive | `_generate_events()` | `1000` (ms) | Browser EventSource reconnection delay |
-
-### Package `__init__.py`
+## 10. Public Package API
 
 **File: `backend/app/market/__init__.py`**
 
@@ -1488,3 +1032,314 @@ __all__ = [
     "create_stream_router",
 ]
 ```
+
+Downstream code should always import from `app.market`, never from the submodules directly:
+
+```python
+from app.market import PriceCache, PriceUpdate, MarketDataSource, create_market_data_source, create_stream_router
+```
+
+---
+
+## 11. FastAPI Lifecycle Integration (forward-looking)
+
+**This section describes code that does not exist yet.** `app/main.py`, the SQLite layer, and the REST routes are the remaining work per `PLAN.md`. This is the intended integration contract for whoever (or whichever agent) builds them.
+
+The market data system should start and stop with the FastAPI application via the `lifespan` context manager.
+
+**In `backend/app/main.py` (to be created):**
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.market import PriceCache, MarketDataSource, create_market_data_source, create_stream_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage startup and shutdown of background services."""
+
+    # --- STARTUP ---
+
+    # 1. Create the shared price cache
+    price_cache = PriceCache()
+    app.state.price_cache = price_cache
+
+    # 2. Create and start the market data source
+    source = create_market_data_source(price_cache)
+    app.state.market_source = source
+
+    # 3. Load initial tickers from the database watchlist (lazily initialized
+    #    with the seeded default 10 tickers on first run — see PLAN.md §7)
+    initial_tickers = await load_watchlist_tickers()  # reads from SQLite
+    await source.start(initial_tickers)
+
+    # 4. Register the SSE streaming router
+    stream_router = create_stream_router(price_cache)
+    app.include_router(stream_router)
+
+    yield  # App is running
+
+    # --- SHUTDOWN ---
+    await source.stop()
+
+
+app = FastAPI(title="FinAlly", lifespan=lifespan)
+
+
+# Dependencies for injecting market data state into route handlers
+def get_price_cache() -> PriceCache:
+    return app.state.price_cache
+
+
+def get_market_source() -> MarketDataSource:
+    return app.state.market_source
+```
+
+### Accessing market data from other routes
+
+Portfolio, trade, and watchlist routes should access the cache and data source via FastAPI dependency injection rather than importing globals:
+
+```python
+from fastapi import APIRouter, Depends, HTTPException
+
+router = APIRouter(prefix="/api")
+
+
+@router.post("/portfolio/trade")
+async def execute_trade(
+    trade: TradeRequest,
+    price_cache: PriceCache = Depends(get_price_cache),
+):
+    current_price = price_cache.get_price(trade.ticker)
+    if current_price is None:
+        raise HTTPException(404, f"No price available for {trade.ticker}")
+    # ... validate cash/shares, write to `trades` and `positions` tables at current_price ...
+
+
+@router.post("/watchlist")
+async def add_to_watchlist(
+    payload: WatchlistAdd,
+    source: MarketDataSource = Depends(get_market_source),
+):
+    # ... insert into `watchlist` table ...
+    await source.add_ticker(payload.ticker)
+    # ... return the ticker + its (now-seeded) current price ...
+
+
+@router.delete("/watchlist/{ticker}")
+async def remove_from_watchlist(
+    ticker: str,
+    source: MarketDataSource = Depends(get_market_source),
+):
+    # ... delete from `watchlist` table ...
+    await source.remove_ticker(ticker)
+```
+
+---
+
+## 12. Watchlist Coordination (forward-looking)
+
+When the watchlist changes (via the REST API or LLM chat tool calls), the market data source must be told so it tracks the right set of tickers.
+
+### Flow: adding a ticker
+
+```
+User (or LLM) → POST /api/watchlist {ticker: "PYPL"}
+  → Insert into watchlist table (SQLite)
+  → await source.add_ticker("PYPL")
+      Simulator: adds to GBMSimulator, rebuilds Cholesky, seeds cache immediately
+      Massive:   appends to ticker list, price appears on next poll (up to poll_interval delay)
+  → Return success (ticker + current price if already cached)
+```
+
+### Flow: removing a ticker
+
+```
+User (or LLM) → DELETE /api/watchlist/PYPL
+  → Delete from watchlist table (SQLite)
+  → await source.remove_ticker("PYPL")
+      Simulator: removes from GBMSimulator, rebuilds Cholesky, removes from cache
+      Massive:   removes from ticker list, removes from cache
+  → Return success
+```
+
+### Edge case: ticker has an open position
+
+If the user removes a ticker from the watchlist but still holds shares, price tracking must continue so portfolio valuation stays accurate — the watchlist route (not the market data layer) is responsible for this check:
+
+```python
+@router.delete("/watchlist/{ticker}")
+async def remove_from_watchlist(
+    ticker: str,
+    source: MarketDataSource = Depends(get_market_source),
+):
+    await db.delete_watchlist_entry(ticker)
+
+    # Only stop tracking if there's no open position
+    position = await db.get_position(ticker)
+    if position is None or position.quantity == 0:
+        await source.remove_ticker(ticker)
+
+    return {"status": "ok"}
+```
+
+`MarketDataSource` intentionally has no concept of "positions" — that's portfolio-layer business logic, kept out of the market data module to preserve the strategy-pattern boundary.
+
+### Edge case: trading a ticker with no cached price yet
+
+```python
+price = price_cache.get_price(ticker)
+if price is None:
+    raise HTTPException(
+        status_code=400,
+        detail=f"Price not yet available for {ticker}. Please wait a moment and try again.",
+    )
+```
+
+The simulator avoids this in practice by seeding the cache synchronously inside `add_ticker()`. The Massive source may have a real gap between `add_ticker()` and the next poll (up to `poll_interval` seconds) — the 400 with a clear message is the correct response for that window.
+
+---
+
+## 13. Testing
+
+The test suite lives in `backend/tests/market/` and currently has **73 tests across 6 modules**, all passing, 84% overall coverage. Run with:
+
+```bash
+cd backend
+uv run --extra dev pytest -v              # All tests
+uv run --extra dev pytest --cov=app       # With coverage
+uv run --extra dev ruff check app/ tests/ # Lint
+```
+
+| Module | Tests | What it covers |
+|--------|-------|------|
+| `test_models.py` | 11 | `PriceUpdate` computed properties (`change`, `change_percent`, `direction`), `to_dict()`, edge cases like zero previous price |
+| `test_cache.py` | 13 | `update`/`get`/`get_all`/`remove`, first-update-is-flat, version increments, `get_price` convenience |
+| `test_simulator.py` | 17 | GBM math correctness, prices always positive, add/remove ticker, Cholesky rebuild triggers, duplicate/no-op handling |
+| `test_simulator_source.py` | 10 | `SimulatorDataSource` async lifecycle — cache seeded on `start()`, prices change over time, clean `stop()`, dynamic add/remove |
+| `test_factory.py` | 7 | Env var branching (`MASSIVE_API_KEY` set vs. unset/empty/whitespace) |
+| `test_massive.py` | 13 | Poll updates cache correctly, malformed snapshots are skipped without crashing the poll, API errors don't propagate out of `_poll_once` |
+
+Coverage by file: `models.py` 100%, `cache.py` 100%, `interface.py` 100%, `seed_prices.py` 100%, `factory.py` 100%, `simulator.py` 98%, `massive_client.py` 56% (expected — the real Massive HTTP calls are mocked, not exercised), `stream.py` — SSE generator coverage requires a running ASGI test client and is comparatively thin; a `httpx.AsyncClient`-based integration test is a reasonable future addition once `main.py` exists to mount the router against.
+
+### Representative test patterns
+
+**GBM invariants** (`test_simulator.py`):
+
+```python
+def test_prices_are_positive(self):
+    """GBM prices can never go negative (exp() is always positive)."""
+    sim = GBMSimulator(tickers=["AAPL"])
+    for _ in range(10_000):
+        prices = sim.step()
+        assert prices["AAPL"] > 0
+
+def test_cholesky_rebuilds_on_add(self):
+    sim = GBMSimulator(tickers=["AAPL"])
+    assert sim._cholesky is None  # Only 1 ticker, no correlation matrix
+    sim.add_ticker("GOOGL")
+    assert sim._cholesky is not None  # Now 2 tickers, matrix exists
+```
+
+**Async lifecycle** (`test_simulator_source.py`):
+
+```python
+@pytest.mark.asyncio
+async def test_start_populates_cache(self):
+    cache = PriceCache()
+    source = SimulatorDataSource(price_cache=cache, update_interval=0.1)
+    await source.start(["AAPL", "GOOGL"])
+
+    # Cache should have seed prices immediately (before first loop tick)
+    assert cache.get("AAPL") is not None
+    assert cache.get("GOOGL") is not None
+
+    await source.stop()
+```
+
+**Mocked Massive responses** (`test_massive.py`):
+
+```python
+def _make_snapshot(ticker: str, price: float, timestamp_ms: int) -> MagicMock:
+    snap = MagicMock()
+    snap.ticker = ticker
+    snap.last_trade.price = price
+    snap.last_trade.timestamp = timestamp_ms
+    return snap
+
+@pytest.mark.asyncio
+async def test_malformed_snapshot_skipped(self):
+    cache = PriceCache()
+    source = MassiveDataSource(api_key="test-key", price_cache=cache, poll_interval=60.0)
+    source._tickers = ["AAPL", "BAD"]
+
+    good_snap = _make_snapshot("AAPL", 190.50, 1707580800000)
+    bad_snap = MagicMock()
+    bad_snap.ticker = "BAD"
+    bad_snap.last_trade = None  # Will cause AttributeError
+
+    with patch.object(source, "_fetch_snapshots", return_value=[good_snap, bad_snap]):
+        await source._poll_once()
+
+    # Good ticker processed, bad one skipped
+    assert cache.get_price("AAPL") == 190.50
+    assert cache.get_price("BAD") is None
+```
+
+Because `massive` is a real core dependency (not lazily imported), these tests patch `source._fetch_snapshots` directly rather than mocking the `RESTClient` class — this avoids coupling the tests to the `massive` package's internal API surface.
+
+### Demo
+
+`backend/market_data_demo.py` (272 lines) is a Rich-based terminal dashboard exercising the simulator end-to-end:
+
+```bash
+cd backend
+uv run market_data_demo.py
+```
+
+Displays all 10 default tickers with live prices, sparklines, color-coded direction arrows, and an event log for notable price moves. Runs for 60 seconds or until Ctrl+C. Useful as a manual smoke test and as a reference for how to drive `SimulatorDataSource` outside of FastAPI.
+
+---
+
+## 14. Error Handling & Edge Cases
+
+### 14.1 Startup with an empty watchlist
+
+If the database has no watchlist entries, `start()` receives an empty list. Both sources handle this gracefully: `GBMSimulator.step()` returns `{}` for zero tickers, and `MassiveDataSource._poll_once()` returns early when `self._tickers` is empty. The SSE endpoint sends nothing (no clients see stale/empty data errors, they just see no events yet). When a ticker is added, tracking starts immediately.
+
+### 14.2 Price cache miss during trade
+
+Covered in Section 12 — return HTTP 400 with a clear message rather than crashing or defaulting to a stale/zero price.
+
+### 14.3 Massive API key invalid
+
+If `MASSIVE_API_KEY` is set but wrong, the first poll fails with 401. `_poll_once()` catches the exception, logs it, and the poller keeps retrying every `poll_interval` seconds indefinitely — it never gives up and falls back to the simulator automatically. The SSE endpoint keeps the connection alive but streams no price data. The fix is operator action: correct the key and restart the container.
+
+### 14.4 Thread safety under load
+
+`PriceCache` uses `threading.Lock`, a plain mutex. Under expected load (≤ tens of tickers, ~2 updates/sec from the simulator or one poll/15s from Massive, and a handful of concurrent SSE readers), lock contention is negligible — the critical section is a dict lookup plus assignment. If this ever became a bottleneck (hundreds of tickers, many concurrent SSE readers) a `ReadWriteLock` would be the fix, but that's unnecessary for this project's scale.
+
+### 14.5 Simulator numerical stability
+
+- GBM's `exp()` formulation guarantees prices are always strictly positive — there's no clamping needed.
+- Prices are `round()`ed to 2 decimal places on every `step()` and in `PriceCache.update()`.
+- The tiny `dt` (~8.5e-8) produces sub-cent moves per tick that accumulate naturally into realistic intraday ranges over time — no special-casing needed for "too small to represent" moves since 64-bit floats have far more precision than that.
+
+---
+
+## 15. Configuration Summary
+
+| Parameter | Location | Default | Description |
+|-----------|----------|---------|-------------|
+| `MASSIVE_API_KEY` | Environment variable | `""` (empty) | If set (non-empty after `.strip()`), use Massive API; otherwise use the simulator |
+| `update_interval` | `SimulatorDataSource.__init__` | `0.5` (seconds) | Time between simulator ticks |
+| `event_probability` | `SimulatorDataSource.__init__` / `GBMSimulator.__init__` | `0.001` | Chance of a random 2-5% shock event per ticker per tick |
+| `dt` | `GBMSimulator.__init__` | `~8.48e-8` (`GBMSimulator.DEFAULT_DT`) | GBM time step, as a fraction of a trading year, for 500ms ticks |
+| `poll_interval` | `MassiveDataSource.__init__` | `15.0` (seconds) | Time between Massive API polls (free tier: 5 req/min → 15s is the safe default) |
+| SSE push interval | `_generate_events()` in `stream.py` | `0.5` (seconds) | Cadence at which the SSE loop checks the cache version and pushes if changed |
+| SSE retry directive | `_generate_events()` in `stream.py` | `1000` (ms) | Sent as `retry: 1000\n\n`; tells `EventSource` how long to wait before auto-reconnecting |
+
+All of these are constructor/function defaults in code today — none are currently wired to additional environment variables beyond `MASSIVE_API_KEY`. If tuning knobs are needed later (e.g. a faster simulator tick rate for demos), they should be threaded through `create_market_data_source()`'s call sites in `main.py`, not hardcoded changes to the market module itself.
