@@ -454,3 +454,48 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+---
+
+## 13. Review — Questions, Clarifications & Simplifications
+
+_Added during a documentation review pass. These are open items to resolve before/while building the remaining platform (the market data component is already complete — see `MARKET_DATA_SUMMARY.md`). Items are grouped by type and roughly ordered by impact._
+
+### A. Gaps that affect correctness (resolve before building)
+
+1. **Pricing tickers that aren't on the watchlist.** Portfolio valuation, P&L, and trade fills all depend on a live price from the `PriceCache`, but the cache only tracks *watched* tickers. If a user (or the AI) buys a ticker and then removes it from the watchlist, the position still needs a current price. **Proposal:** the tracked ticker set should be the *union of watchlist + open positions*, and removing a ticker from the watchlist should be blocked (or silently keep pricing) while a position is open. This needs to be stated explicitly.
+
+2. **Adding/trading an unknown ticker.** The simulator only has seed prices + GBM params for the 10 default tickers (`seed_prices.py`), yet the plan explicitly shows the user and the AI adding new tickers (e.g. `PYPL`). What happens on `POST /api/watchlist {ticker: "PYPL"}` in simulator mode? Options: (a) reject tickers without a seed price, (b) synthesize a seed price (e.g. random in a plausible range) and default GBM params. This decision also gates whether the "AI manages the watchlist proactively" story works. Please specify.
+
+3. **Ticker validation.** Related to the above — is there any validation that a ticker is real/uppercase/known? In Massive mode an invalid ticker returns nothing from Polygon; in simulator mode it either errors or gets synthesized. Define the validation rule and the error response shape for `POST /api/watchlist` and `POST /api/portfolio/trade`.
+
+4. **Market-closed / stale data (Massive mode only).** The simulator runs 24/7, but real Polygon data is stale nights/weekends. Should the UI indicate staleness, or is "last known price" acceptable? Not blocking, but worth a one-line policy so behavior isn't surprising in a demo.
+
+### B. Clarifications / underspecified details
+
+5. **SSE cadence vs. update frequency.** The plan says the server "pushes price updates ... at a regular cadence (~500ms)", but `MARKET_DATA_SUMMARY.md` describes *version-based change detection*, and Massive free tier only refreshes every 15s. These aren't quite consistent. Please clarify the contract: does the stream emit only on change (with periodic keep-alive/heartbeat comments to hold the connection open), or on a fixed timer? Recommend "emit on change + heartbeat every N seconds" and update §6 wording to match the implemented behavior.
+
+6. **Fractional vs. dollar-denominated orders.** The schema stores `quantity` as `REAL` (fractional supported), but the LLM trade schema and trade bar imply whole-share integer quantities. Can the user say "buy $500 of NVDA"? If dollar-based sizing isn't supported, state that trades are quantity-only; if it is, define where the dollars→shares conversion happens.
+
+7. **Selling the full position.** §7 says a sell can make a position "disappear." Confirm: is the `positions` row deleted at quantity 0, or kept with `quantity=0`? The positions table, heatmap, and P&L logic should agree. (Recommend deleting the row.)
+
+8. **Conversation history budget.** §9 loads "recent conversation history" into the prompt but never bounds it. Specify a concrete cap (e.g. last 20 messages or a token budget) so the prompt can't grow without limit as `chat_messages` accumulates.
+
+9. **Structured-output support on the chosen model.** The plan pins `openrouter/openai/gpt-oss-120b` via Cerebras with Structured Outputs. Worth confirming this model+provider combination actually honors JSON-schema structured outputs through OpenRouter — if not, a fallback (JSON mode + validation/repair) should be defined. This is a known area where provider support varies.
+
+10. **Lazy init timing.** §7 says the DB initializes "on startup or first request" — pick one. A FastAPI startup/lifespan event is simpler and avoids a race where `/api/health` (or the price task) runs before tables exist.
+
+### C. Documentation inconsistency
+
+11. **Named volume vs. bind mount.** §4 and §11 conflict: §11's `docker run` uses a *named volume* (`-v finally-data:/app/db`), while the prose says "the `db/` directory in the project root maps to `/app/db`" (a *bind mount* to `./db`). These are different persistence models. Pick one and make all of §4, §11, and the start scripts consistent. (A bind mount to `./db` matches the "`finally.db` is gitignored, dir has `.gitkeep`" story better and is easier for students to inspect.)
+
+### D. Opportunities to simplify
+
+12. **`portfolio_snapshots` unbounded growth.** A row every 30s runs ~2,880 rows/day indefinitely. For a single-user demo this is harmless but never pruned. Consider either downsampling for the P&L chart query or capping retention — or simply acknowledge in the doc that unbounded growth is acceptable for the demo's lifetime.
+
+13. **`chat_messages.actions` partly duplicates `trades`.** Executed trades live in both the append-only `trades` log and the per-message `actions` JSON. That's fine for rendering inline confirmations, but note the `trades` table is the source of truth for portfolio math; `actions` is display-only. Stating this avoids double-counting bugs.
+
+14. **Four start/stop scripts.** `start_mac.sh` / `stop_mac.sh` / `start_windows.ps1` / `stop_windows.ps1` all wrap the same `docker run`. Not worth collapsing (each OS wants its native shell), but the two scripts per OS could be a single `finally.sh {start|stop}` / `finally.ps1 {start|stop}` to halve the surface area. Decision : Rejected.
+Reason: Keeping separate start and stop scripts for each operating system makes the project easier to understand and use, especially for beginners. The small amount of duplication is acceptable in exchange for better clarity.
+
+15. **`docker-compose.yml` (optional) + `docker run` in scripts.** The plan offers both a convenience compose file and hand-rolled `docker run` scripts. If the scripts simply called `docker compose up -d` / `down`, there'd be one source of truth for ports/volumes/env instead of two that can drift.
