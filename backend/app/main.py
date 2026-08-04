@@ -133,7 +133,7 @@ def _mount_static(app: FastAPI) -> None:
 
     index_file = STATIC_DIR / "index.html"
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @app.get("/{full_path:path}", include_in_schema=False, response_model=None)
     async def spa_fallback(full_path: str, request: Request) -> FileResponse | JSONResponse:
         """Serve a static file if it exists, else fall back to index.html.
 
