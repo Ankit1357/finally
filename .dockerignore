@@ -1,0 +1,40 @@
+# Keep the build context small and reproducible.
+
+# Version control / editor
+.git
+.gitignore
+.github
+.agents
+.claude
+
+# Docs / planning (not needed in the image)
+planning
+README.md
+*.md
+!backend/README.md
+
+# Python caches / envs
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+**/venv
+**/.mypy_cache
+**/*.pyc
+
+# Node
+frontend/node_modules
+frontend/.next
+frontend/out
+
+# Runtime data (SQLite DB is bind-mounted, never baked into the image)
+db/*.db
+db/*.db-*
+
+# Local env files (secrets) — provided at runtime via env_file
+.env
+.env.*
+!.env.example
+
+# Test infra not needed in the production image
+test
